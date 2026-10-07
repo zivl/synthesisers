@@ -1,0 +1,421 @@
+// Acid303v2 — TB-303-style acid line for the ESP32-C3 Super Mini.
+//
+// Hardware: 3× B10k pots + MAX98357A I²S amp (+ onboard OLED, BOOT button).
+//   Pot 1 (GPIO 0) CUTOFF  — exponential 50 Hz … 3 kHz
+//   Pot 2 (GPIO 1) RESO    — up to near self-oscillation
+//   Pot 3 (GPIO 3) ENV     — "acid" macro: env-mod depth + filter decay together
+//   BOOT  (GPIO 9)         — press for a fresh random pattern
+//
+// Changes vs Acid303 (v1):
+//   - PolyBLEP band-limited saw (no aliasing buzz on high notes)
+//   - per-sample smoothing of every pot-driven parameter (no zipper noise)
+//   - 2× oversampled Chamberlin SVF (stable up to ~9 kHz cutoff with high Q)
+//   - real 303 slide/tie: slid notes glide exponentially and don't retrigger envelopes
+//   - gate-based amp envelope with short attack/release (no note clicks)
+//   - cubic soft-clip on the output for grit
+//   - pattern slowly evolves (one step mutates every MUTATE_BARS bars)
+
+#include <Wire.h>
+#include <U8g2lib.h>
+#include <ESP_I2S.h>
+#include <math.h>
+
+static inline uint32_t inc_for_hz(float hz);
+static int32_t         hz_to_f_q16(float hz);
+static int32_t         coef_for_ms(float ms);
+static void            randomize_pattern();
+static void            mutate_pattern();
+static void            start_step(int step);
+static void            read_pots();
+static void            read_button();
+static void            render_display();
+void setup();
+void loop();
+
+U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+I2SClass i2s;
+
+constexpr int I2S_BCLK = 7;
+constexpr int I2S_LRC  = 10;
+constexpr int I2S_DIN  = 20;
+
+constexpr int POT_CUTOFF_PIN = 0;
+constexpr int POT_RESO_PIN   = 1;
+constexpr int POT_ENV_PIN    = 3;
+constexpr int BOOT_BTN_PIN       = 9;   // active-LOW; only matters at reset, free at runtime
+
+constexpr int SAMPLE_RATE = 32000;
+constexpr int FILTER_RATE = SAMPLE_RATE * 2;   // SVF runs twice per sample
+constexpr int AUDIO_BUF = 256;
+int16_t audioBuf[AUDIO_BUF];
+
+constexpr float BPM = 130.0f;
+constexpr int STEPS = 16;
+constexpr uint32_t SAMPLES_PER_STEP =
+    (uint32_t)((double)SAMPLE_RATE * 60.0 / (BPM * 4.0));
+constexpr uint32_t GATE_SAMPLES = SAMPLES_PER_STEP * 55 / 100;
+constexpr int MUTATE_BARS = 4;      // 0 = never mutate
+
+// ---- Pattern (semitones relative to A2; REST = no note) ----
+
+constexpr int8_t REST = -128;
+constexpr int SEMI_MIN = -5;        // E2
+constexpr int SEMI_MAX = 24;        // A4
+uint32_t semi_inc[SEMI_MAX - SEMI_MIN + 1];
+
+int8_t pat_note[STEPS]  = {0, REST, 0, 12, 0, REST, 3, 3, 0, REST, 0, -2, 0, REST, 0, -1};
+bool   pat_accent[STEPS] = {1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0};
+bool   pat_slide[STEPS]  = {0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0};
+
+// Weighted pool for the generator: root-heavy A minor/phrygian
+const int8_t NOTE_POOL[] = {0, 0, 0, 0, 0, 12, 12, 3, 3, 7, 10, -2, 5, 1, 15};
+constexpr int NOTE_POOL_N = sizeof(NOTE_POOL) / sizeof(NOTE_POOL[0]);
+
+uint32_t samples_into_step = 0;
+int      current_step = -1;
+int      bar_count = 0;
+int      mutated_step = -1;         // highlighted on the OLED for one bar
+bool     tie_out = false;           // current step slides into the next → hold gate
+
+// ---- Voice state ----
+
+uint32_t osc_phase = 0;
+uint32_t osc_inc = 0;
+uint32_t osc_target_inc = 0;
+bool     sliding = false;
+constexpr int SLIDE_SHIFT = 10;     // τ ≈ 1024 samples ≈ 32 ms
+
+enum AmpStage : uint8_t { AMP_RELEASE, AMP_ATTACK, AMP_HOLD };
+AmpStage amp_stage = AMP_RELEASE;
+int32_t  amp_q24 = 0;               // 1.0 = 1 << 24
+int32_t  amp_peak_q24 = 0;
+int32_t  amp_attack_step = 0;
+int32_t  amp_hold_coef = 0;         // Q24 per-sample exponential decay coefficients
+int32_t  amp_release_coef = 0;
+
+int32_t  fenv_q24 = 0;
+int32_t  fenv_coef = 0;
+bool     cur_accent = false;
+
+int32_t svf_low = 0;
+int32_t svf_band = 0;
+
+// Parameter targets (written once per buffer) and per-sample smoothed values (Q24)
+int32_t cutoff_target_q24 = 0, cutoff_q24 = 0;
+int32_t reso_target_q24   = 0, reso_q24   = 0;
+int32_t envamt_target_q24 = 0, envamt_q24 = 0;
+int     fenv_decay_ms = 250;
+
+int32_t F_MIN = 0;
+int32_t F_MAX = 0;
+
+// ---- Pots: slow EMA for audio, fast EMA only for change detection ----
+
+uint16_t pot_val[3]  = {2048, 2048, 2048};
+uint16_t pot_fast[3] = {2048, 2048, 2048};
+const int POT_PINS[3] = {POT_CUTOFF_PIN, POT_RESO_PIN, POT_ENV_PIN};
+static const char* const POT_NAMES[] = {"CUT", "RES", "ENV"};
+
+int      active_pot_idx       = -1;
+uint32_t pot_display_until_ms = 0;
+constexpr int      POT_CHANGE_THRESH = 20;
+constexpr uint32_t POT_DISPLAY_MS   = 2000;
+
+bool     boot_prev = false;
+uint32_t new_pattern_until_ms = 0;
+
+static inline uint32_t inc_for_hz(float hz) {
+  return (uint32_t)((double)hz * 4294967296.0 / (double)SAMPLE_RATE);
+}
+
+// Chamberlin coefficient f = 2·sin(π·fc / fs), at the oversampled filter rate
+static int32_t hz_to_f_q16(float hz) {
+  return (int32_t)(2.0f * sinf((float)PI * hz / (float)FILTER_RATE) * 65536.0f);
+}
+
+// Q24 coefficient for x -= x·c each sample → time constant of `ms`
+static int32_t coef_for_ms(float ms) {
+  float samples = ms * (float)SAMPLE_RATE / 1000.0f;
+  if (samples < 1.0f) samples = 1.0f;
+  return (int32_t)(16777216.0f / samples);
+}
+
+static void randomize_pattern() {
+  for (int s = 0; s < STEPS; s++) {
+    bool rest = (s % 4 != 0) && random(100) < 30;   // downbeats always play
+    pat_note[s]   = rest ? REST : NOTE_POOL[random(NOTE_POOL_N)];
+    pat_accent[s] = !rest && random(100) < 25;
+    pat_slide[s]  = !rest && random(100) < 18;
+  }
+  mutated_step = -1;
+}
+
+static void mutate_pattern() {
+  int s = random(STEPS);
+  switch (random(4)) {
+    case 0:
+      pat_note[s] = NOTE_POOL[random(NOTE_POOL_N)];
+      break;
+    case 1:
+      if (s % 4 != 0) pat_note[s] = (pat_note[s] == REST) ? NOTE_POOL[random(NOTE_POOL_N)] : REST;
+      break;
+    case 2:
+      pat_accent[s] = !pat_accent[s];
+      break;
+    default:
+      pat_slide[s] = !pat_slide[s];
+      break;
+  }
+  mutated_step = s;
+}
+
+static void start_step(int step) {
+  int prev = (step - 1 + STEPS) % STEPS;
+  int next = (step + 1) % STEPS;
+  bool has_note = pat_note[step] != REST;
+  bool tie_in = pat_slide[prev] && pat_note[prev] != REST && has_note;
+  tie_out = pat_slide[step] && has_note && pat_note[next] != REST;
+
+  if (!has_note) {
+    amp_stage = AMP_RELEASE;
+    return;
+  }
+
+  osc_target_inc = semi_inc[pat_note[step] - SEMI_MIN];
+
+  if (tie_in) {
+    // 303 slide: pitch glides, envelopes keep running
+    sliding = true;
+    return;
+  }
+
+  // Fresh note: osc keeps its phase (no reset click), envelopes retrigger
+  sliding = false;
+  osc_inc = osc_target_inc;
+  cur_accent = pat_accent[step];
+
+  amp_peak_q24 = cur_accent ? (1 << 24) : (int32_t)(0.62f * (1 << 24));
+  int32_t rise = amp_peak_q24 - amp_q24;
+  if (rise > 0) {
+    amp_attack_step = rise / (SAMPLE_RATE / 1000 * 2);   // 2 ms attack
+    amp_stage = AMP_ATTACK;
+  } else {
+    amp_stage = AMP_HOLD;
+  }
+
+  fenv_q24 = 1 << 24;
+  // Accent forces a short, punchy filter decay like the real 303
+  int ms = cur_accent ? min(fenv_decay_ms, 200) : fenv_decay_ms;
+  fenv_coef = coef_for_ms((float)ms);
+}
+
+static void read_pots() {
+  int best = -1, best_d = POT_CHANGE_THRESH - 1;
+  for (int i = 0; i < 3; i++) {
+    uint16_t raw = (uint16_t)analogRead(POT_PINS[i]);
+    pot_val[i]  = (uint16_t)((pot_val[i] * 7u + raw) >> 3);
+    pot_fast[i] = (uint16_t)((pot_fast[i] + raw) >> 1);
+    int d = abs((int)pot_fast[i] - (int)pot_val[i]);
+    if (d > best_d) { best_d = d; best = i; }
+  }
+  if (best >= 0) {
+    active_pot_idx       = best;
+    pot_display_until_ms = millis() + POT_DISPLAY_MS;
+  }
+
+  float p_cut = pot_val[0] / 4095.0f;
+  float p_res = pot_val[1] / 4095.0f;
+  float p_env = pot_val[2] / 4095.0f;
+
+  float cutoff_hz = 50.0f * powf(3000.0f / 50.0f, p_cut);
+  cutoff_target_q24 = hz_to_f_q16(cutoff_hz) << 8;
+
+  // q = 1/Q: 0.46 (soft) → 0.035 (screaming); squared so the top of the pot has more travel
+  float q = 0.46f - (0.46f - 0.035f) * (1.0f - (1.0f - p_res) * (1.0f - p_res));
+  reso_target_q24 = (int32_t)(q * 16777216.0f);
+
+  // ENV macro: depth up to +6 kHz worth of f, decay 80 ms → 1 s
+  envamt_target_q24 = (int32_t)(p_env * (float)hz_to_f_q16(6000.0f)) << 8;
+  fenv_decay_ms = 80 + (int)(p_env * p_env * 920.0f);
+}
+
+static void read_button() {
+  bool down = digitalRead(BOOT_BTN_PIN) == LOW;
+  if (down && !boot_prev) {
+    randomize_pattern();
+    new_pattern_until_ms = millis() + 800;
+  }
+  boot_prev = down;
+}
+
+static void render_display() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_5x7_tr);
+
+  u8g2.setCursor(0, 7);
+  u8g2.print("303v2");
+  u8g2.setCursor(52, 7);
+  u8g2.print((int)BPM);
+
+  // Step grid: playhead on top, pitch as height, accent = filled, slide = underline
+  for (int s = 0; s < STEPS; s++) {
+    int x = s * 4 + 4;
+    if (s == current_step) u8g2.drawBox(x, 10, 3, 2);
+    if (s == mutated_step) u8g2.drawPixel(x + 1, 13);
+    if (pat_note[s] != REST) {
+      int y = 28 - (pat_note[s] - SEMI_MIN) * 12 / (SEMI_MAX - SEMI_MIN);
+      if (pat_accent[s]) u8g2.drawBox(x, y, 3, 3);
+      else               u8g2.drawFrame(x, y, 3, 3);
+    }
+    if (pat_slide[s]) u8g2.drawHLine(x, 31, 4);
+  }
+
+  uint32_t now = millis();
+  if (now < new_pattern_until_ms) {
+    u8g2.setCursor(0, 39);
+    u8g2.print("NEW PATTERN");
+  } else if (now < pot_display_until_ms && active_pot_idx >= 0) {
+    u8g2.setCursor(0, 39);
+    u8g2.print(POT_NAMES[active_pot_idx]);
+    u8g2.drawFrame(21, 34, 50, 4);
+    int fill = (int)((uint32_t)pot_val[active_pot_idx] * 50 / 4095);
+    if (fill > 0) u8g2.drawBox(21, 34, fill, 4);
+  }
+
+  u8g2.sendBuffer();
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
+
+  Wire.begin(5, 6);
+  Wire.setClock(400000);
+  u8g2.begin();
+
+  for (int s = SEMI_MIN; s <= SEMI_MAX; s++) {
+    semi_inc[s - SEMI_MIN] = inc_for_hz(110.0f * powf(2.0f, s / 12.0f));
+  }
+
+  F_MIN = hz_to_f_q16(30.0f);
+  F_MAX = hz_to_f_q16(9000.0f);
+  amp_hold_coef    = coef_for_ms(900.0f);
+  amp_release_coef = coef_for_ms(4.0f);
+
+  // Prime pot targets so the smoothers start where the knobs are
+  for (int i = 0; i < 8; i++) read_pots();
+  cutoff_q24 = cutoff_target_q24;
+  reso_q24   = reso_target_q24;
+  envamt_q24 = envamt_target_q24;
+  active_pot_idx = -1;
+  pot_display_until_ms = 0;
+
+  i2s.setPins(I2S_BCLK, I2S_LRC, I2S_DIN);
+  if (!i2s.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
+    Serial.println("I2S begin failed");
+  } else {
+    Serial.printf("Acid303v2: %d BPM, %d Hz\n", (int)BPM, SAMPLE_RATE);
+  }
+}
+
+void loop() {
+  read_pots();
+  read_button();
+
+  for (int i = 0; i < AUDIO_BUF; i++) {
+    // ---- Sequencer ----
+    if (samples_into_step == 0) {
+      current_step = (current_step + 1) % STEPS;
+      if (current_step == 0) {
+        bar_count++;
+        if (MUTATE_BARS > 0) {
+          if (bar_count % MUTATE_BARS == 0) mutate_pattern();
+          else mutated_step = -1;
+        }
+      }
+      start_step(current_step);
+    }
+    if (samples_into_step == GATE_SAMPLES && !tie_out) amp_stage = AMP_RELEASE;
+    if (++samples_into_step >= SAMPLES_PER_STEP) samples_into_step = 0;
+
+    // ---- Parameter smoothing (τ ≈ 128 samples ≈ 4 ms) ----
+    cutoff_q24 += (cutoff_target_q24 - cutoff_q24) >> 7;
+    reso_q24   += (reso_target_q24   - reso_q24)   >> 7;
+    envamt_q24 += (envamt_target_q24 - envamt_q24) >> 7;
+
+    // ---- Oscillator: PolyBLEP saw ----
+    if (sliding) {
+      int32_t d = (int32_t)(osc_target_inc - osc_inc);
+      osc_inc += d >> SLIDE_SHIFT;
+      if (d > -1024 && d < 1024) { osc_inc = osc_target_inc; sliding = false; }
+    }
+    int32_t t  = (int32_t)(osc_phase >> 16);   // Q16 0..1
+    int32_t dt = (int32_t)(osc_inc >> 16);
+    int32_t saw = (t << 1) - 65536;            // Q16 −1..1
+    if (dt > 0) {
+      if (t < dt) {
+        int32_t x = (t << 16) / dt;
+        saw -= x + x - (int32_t)(((int64_t)x * x) >> 16) - 65536;
+      } else if (t > 65536 - dt) {
+        int32_t x = (int32_t)((int64_t)(t - 65536) * 65536 / dt);
+        saw -= (int32_t)(((int64_t)x * x) >> 16) + x + x + 65536;
+      }
+    }
+    osc_phase += osc_inc;
+    saw >>= 1;                                 // Q15
+
+    // ---- Amp envelope ----
+    switch (amp_stage) {
+      case AMP_ATTACK:
+        amp_q24 += amp_attack_step;
+        if (amp_q24 >= amp_peak_q24) { amp_q24 = amp_peak_q24; amp_stage = AMP_HOLD; }
+        break;
+      case AMP_HOLD:
+        amp_q24 -= (int32_t)(((int64_t)amp_q24 * amp_hold_coef) >> 24);
+        break;
+      default:
+        amp_q24 -= (int32_t)(((int64_t)amp_q24 * amp_release_coef) >> 24);
+        break;
+    }
+    int32_t voice = (saw * (amp_q24 >> 9)) >> 15;
+
+    // ---- Filter envelope → cutoff ----
+    fenv_q24 -= (int32_t)(((int64_t)fenv_q24 * fenv_coef) >> 24);
+    int32_t env_amt = envamt_q24 >> 8;
+    if (cur_accent) env_amt += env_amt >> 1;
+    int32_t f = (cutoff_q24 >> 8) + (int32_t)(((int64_t)(fenv_q24 >> 8) * env_amt) >> 16);
+    if (f < F_MIN) f = F_MIN;
+    if (f > F_MAX) f = F_MAX;
+    int32_t q = reso_q24 >> 8;
+
+    // ---- 2× oversampled Chamberlin SVF ----
+    for (int k = 0; k < 2; k++) {
+      svf_low += (int32_t)(((int64_t)f * svf_band) >> 16);
+      int32_t high = voice - svf_low - (int32_t)(((int64_t)q * svf_band) >> 16);
+      svf_band += (int32_t)(((int64_t)f * high) >> 16);
+      if (svf_band >  (1 << 21)) svf_band =  (1 << 21);
+      if (svf_band < -(1 << 21)) svf_band = -(1 << 21);
+    }
+    if (svf_low >  (1 << 21)) svf_low =  (1 << 21);
+    if (svf_low < -(1 << 21)) svf_low = -(1 << 21);
+
+    // ---- Cubic soft clip + master level ----
+    int32_t x = svf_low;
+    if (x >  32768) x =  32768;
+    if (x < -32768) x = -32768;
+    int32_t x3 = (int32_t)(((int64_t)x * x * x) >> 30);
+    int32_t y = (3 * x - x3) >> 1;
+    y = (y * 23) >> 5;                         // ≈ 0.72 headroom
+    if (y > 32767)  y = 32767;
+    if (y < -32768) y = -32768;
+    audioBuf[i] = (int16_t)y;
+  }
+
+  i2s.write((uint8_t*)audioBuf, sizeof(audioBuf));
+
+  static uint8_t buffer_count = 0;
+  if (++buffer_count >= 4) {
+    buffer_count = 0;
+    render_display();
+  }
+}
