@@ -104,7 +104,7 @@ VCC must be **3V3** — the module drives its OUT pin at VCC level and the C3's 
 | `Disco80/` | 118 BPM four-on-the-floor disco loop: pitched-sine kick with pitch sweep, noise hi-hat, octave-jumper bass, sine lead riff |
 | `DarkSynth/` | Slow synthwave drone in D minor through a 1-pole LPF — three saw voices, long decays, a 13.5 s loop |
 | `Acid303/` | TB-303-style acid bassline: saw oscillator → 2-pole Chamberlin state-variable resonant LPF with filter envelope, slides, accents. Live control via the 4 pots; touch sensors for octave-up and pattern variant |
-| `Acid303v2/` | Leaner 303: **3 pots only** (GPIO 0 Cutoff, 1 Resonance, 3 ENV macro = env-mod + decay) + I²S amp, no touch sensors. PolyBLEP saw, per-sample parameter smoothing, 2× oversampled SVF, real non-retriggering slides, soft-clip. Pattern mutates every 4 bars; BOOT button rolls a new one |
+| `Acid303v2/` | Leaner 303: **3 pots only** (GPIO 0 Cutoff, 1 BEAT = drum intensity, 3 ENV macro = env-mod + decay) + I²S amp, no touch sensors. PolyBLEP saw, per-sample parameter smoothing, 2× oversampled SVF, real non-retriggering slides, soft-clip. Synthesized kick/hats/clap with sidechain ducking. Pattern mutates every 4 bars; BOOT button rolls a new one |
 | `HelloWorld/`, `LEDCFade/`, `DiscoBall/`, `FSharpTone/` | Legacy experiments — kept in tree for reference |
 
 ---

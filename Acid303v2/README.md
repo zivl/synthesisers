@@ -1,6 +1,6 @@
 # Acid303v2
 
-A TB-303-style acid bassline for the **ESP32-C3 Super Mini with 0.42" OLED**, driven by **3 pots** and a **MAX98357A I²S amp**. No touch sensors: the pattern evolves on its own, and the onboard BOOT button rolls a new one.
+A TB-303-style acid bassline plus a drum machine for the **ESP32-C3 Super Mini with 0.42" OLED**, driven by **3 pots** and a **MAX98357A I²S amp**. No touch sensors: the pattern evolves on its own, and the onboard BOOT button rolls a new one.
 
 ---
 
@@ -48,7 +48,7 @@ Every pot is wired the same way: **one outer leg → 3V3, the other outer leg �
 | Pot | Wiper → | Control |
 |---|---|---|
 | 1 | **GPIO 0** | CUTOFF |
-| 2 | **GPIO 1** | RESO |
+| 2 | **GPIO 1** | BEAT |
 | 3 | **GPIO 3** | ENV |
 
 If a pot works backwards (turning clockwise lowers the value), swap its two outer legs.
@@ -64,7 +64,7 @@ Already wired on the board (SDA = GPIO 5, SCL = GPIO 6). Nothing to connect.
 | GPIO | Use |
 |---|---|
 | 0 | Pot 1: CUTOFF |
-| 1 | Pot 2: RESO |
+| 1 | Pot 2: BEAT |
 | 3 | Pot 3: ENV |
 | 5 / 6 | OLED SDA / SCL (onboard) |
 | 7 | I²S BCLK |
@@ -78,7 +78,7 @@ Already wired on the board (SDA = GPIO 5, SCL = GPIO 6). Nothing to connect.
                 ESP32-C3 Super Mini
                ┌───────────────────┐
    5V rail ────┤ 5V           GPIO0├──── Pot 1 wiper (CUTOFF)
-  3V3 rail ────┤ 3V3          GPIO1├──── Pot 2 wiper (RESO)
+  3V3 rail ────┤ 3V3          GPIO1├──── Pot 2 wiper (BEAT)
   GND rail ────┤ GND          GPIO3├──── Pot 3 wiper (ENV)
                │             GPIO7 ├──── Amp BCLK
                │            GPIO10 ├──── Amp LRC
@@ -97,7 +97,7 @@ Already wired on the board (SDA = GPIO 5, SCL = GPIO 6). Nothing to connect.
 | Control | What it does |
 |---|---|
 | **CUTOFF** (pot 1) | Base filter cutoff, 50 Hz → 3 kHz. Exponential, so the bassy low end has more travel |
-| **RESO** (pot 2) | Filter resonance, from soft to nearly self-oscillating. Most of the range is packed at the top of the pot |
+| **BEAT** (pot 2) | Drum intensity, in 6 zones (see below). Fully counter-clockwise = bassline only |
 | **ENV** (pot 3) | The "acid" knob: turns up filter sweep depth (up to +6 kHz) **and** sweep decay (80 ms → 1 s) together |
 | **BOOT** button | Generates a brand-new random pattern |
 
@@ -108,13 +108,28 @@ Accented notes are louder, sweep 50% further and get a short punchy decay (≤ 2
 ## OLED display
 
 ```
-303v2         130      ← title, BPM
+303v2   D3    130      ← title, drum level (0–5), BPM
  ▪                     ← playhead (moves along the 16 steps)
    .                   ← dot = the step that just mutated
  ■ □   ■ □             ← notes: height = pitch, filled = accent, outline = normal
  ─     ──              ← underline = slide into the next step
 CUT [██████    ]       ← last-turned pot (shown for 2 s) / "NEW PATTERN"
 ```
+
+---
+
+## BEAT knob levels
+
+Pot 2 is split into 6 equal zones. A little hysteresis stops the level flickering when the knob rests on a boundary.
+
+| Level | Knob position | Adds |
+|---|---|---|
+| 0 | fully CCW | No drums, bassline only |
+| 1 | | Kick on every beat (four-on-the-floor) |
+| 2 | | + closed hats on the offbeats |
+| 3 | | + clap on beats 2 and 4 |
+| 4 | | + 16th-note hats, offbeat hats open |
+| 5 | fully CW | + extra kick before the bar ends, hats on every step |
 
 ---
 
@@ -152,7 +167,10 @@ arduino-cli monitor -p /dev/cu.usbmodem<NNN> --config baudrate=115200
 | `SLIDE_SHIFT` | 10 | Slide speed (higher = slower glide) |
 | `NOTE_POOL` | A minor/phrygian | Notes the generator picks from (semitones from A2; repeats = higher odds) |
 | `pat_note` / `pat_accent` / `pat_slide` | v1 pattern A | Starting pattern |
-| `y = (y * 23) >> 5` in `loop()` | ≈ 0.72 | Master volume |
+| `RESO_Q` | 0.07 | Fixed resonance (1/Q). Lower = squelchier; ~0.035 is close to self-oscillation, 0.3+ is soft |
+| `KICK_MASK` / `CHAT_MASK` / `OHAT_MASK` / `CLAP_MASK` | see BEAT table | Drum pattern per level (bit *n* = step *n*) |
+| mix line in `loop()` | bass 0.56, kick 0.94 | Bass/drum balance |
+| `y = (soft_clip(mix) * 29) >> 5` | ≈ 0.9 | Master volume |
 
 ---
 
@@ -162,7 +180,10 @@ arduino-cli monitor -p /dev/cu.usbmodem<NNN> --config baudrate=115200
 - **Filter:** Chamberlin state-variable low-pass, **2× oversampled** (64 kHz internal), so it stays stable up to ~9 kHz with high resonance
 - **Envelopes:** exponential. Amp has a 2 ms attack, slow decay while the gate is held and a 4 ms release. Filter decay is set by ENV
 - **Smoothing:** pots are read once per 256-sample buffer, and every derived parameter glides per-sample (~4 ms), so there's no zipper noise
-- **Output:** cubic soft clip for some grit, then about 0.72 master gain
+- **Resonance:** fixed at `RESO_Q` (pot 2 is now the drum knob)
+- **Drums:** kick = sine dropping from 195 Hz to 45 Hz (τ 35 ms, decay τ 300 ms), driven into a soft clip for audible harmonics on small speakers. Hats = high-passed white noise (closed 28 ms, open 140 ms). Clap = band-passed noise, three 9 ms bursts then a 110 ms tail
+- **Sidechain:** the kick ducks the bass by up to 55% for that pumping feel
+- **Output:** cubic soft clip on the bass, a second soft clip on the full mix, then about 0.9 master gain
 - Sample rate **32 kHz**, 16-bit mono I²S. All per-sample math is integer fixed-point (the C3 has no FPU)
 
 ---
